@@ -7,6 +7,7 @@ import {
   deleteCloudCallSheetItem,
   loadCloudCallSheetItems,
   loadCloudLibraries,
+  updateCloudCallSheetItem,
   type CloudLibraries,
 } from "./data/call-sheet-repository";
 import {
@@ -76,6 +77,10 @@ type LibraryKey =
   | "coverage"
 
 type Libraries = Record<LibraryKey, string[]>;
+
+// The concept a play always belongs to, so tapping the play can fill it in.
+type PlayConceptLink = { playType: PlayType; concept: string };
+type PlayConcepts = Record<string, PlayConceptLink>;
 
 // Steps of the big-button entry panel, in the order a snap is charted.
 type EntryStep = "call" | "play" | "defense" | "result";
@@ -801,6 +806,70 @@ function isTagLibrary(name: LibraryKey): boolean {
   return name === "formationTag" || name === "playTag";
 }
 
+/** Reads the concept links saved with the plays in the cloud. */
+function getPlayConcepts(cloudLibraries: CloudLibraries): PlayConcepts {
+  const links: PlayConcepts = {};
+  cloudLibraries.play.forEach((item) => {
+    const { concept, playType } = item.metadata ?? {};
+    if (isTagItem(item) || typeof concept !== "string" || !concept) return;
+    if (playType !== "Run" && playType !== "Pass") return;
+    links[item.name] = { concept, playType };
+  });
+  return links;
+}
+
+/**
+ * Reads one line of the Play column. A line is either a play name, or a row
+ * pasted from a spreadsheet: play, RUN or PASS, concept.
+ * Returns null for a header or blank row, and "invalid" when a row has more
+ * than one cell but no usable type and concept.
+ */
+function parsePlayLine(
+  line: string
+): { name: string; link?: PlayConceptLink } | "invalid" | null {
+  const cells = line.split("\t").map((cell) => cell.trim());
+  const name = cells[0];
+  const rest = cells.slice(1).filter(Boolean);
+
+  if (!name) return rest.length ? "invalid" : null;
+  if (!rest.length) return { name };
+
+  const type = rest[0].toUpperCase();
+  if (type === "PLAY TYPE") return null;
+  if ((type !== "RUN" && type !== "PASS") || !rest[1]) return "invalid";
+
+  return {
+    name,
+    link: { playType: type === "RUN" ? "Run" : "Pass", concept: rest[1] },
+  };
+}
+
+/**
+ * Applies a tap in the Play column and keeps the concept in step with call 1.
+ * A concept the coach picked by hand is left alone.
+ */
+function applyPlayTap(
+  form: PlayForm,
+  value: string,
+  playConcepts: PlayConcepts
+): PlayForm {
+  const calls = togglePlayCall(form, value);
+  const next: PlayForm = { ...form, ...calls };
+  const current = form.runConcept || form.passConcept;
+  const filled = playConcepts[form.play]?.concept;
+
+  if (calls.play === form.play || (current && current !== filled)) return next;
+
+  const link = playConcepts[calls.play];
+  return {
+    ...next,
+    runConcept: link?.playType === "Run" ? link.concept : "",
+    passConcept: link?.playType === "Pass" ? link.concept : "",
+    concept: link?.concept ?? "",
+    playType: link?.playType ?? form.playType,
+  };
+}
+
 function normalizeLibraries(libraries?: Partial<Libraries> | null): Libraries {
   const keys = [
   "formationTag",
@@ -1187,6 +1256,8 @@ function EntryButtonGroup({
 function SpreadsheetColumn({
   label,
   items,
+  details,
+  placeholder,
   draft,
   onDraftChange,
   onSave,
@@ -1194,6 +1265,9 @@ function SpreadsheetColumn({
 }: {
   label: string;
   items: string[];
+  // Optional second line under an item, keyed by item name.
+  details?: Record<string, string>;
+  placeholder?: string;
   draft: string;
   onDraftChange: (value: string) => void;
   onSave: () => void;
@@ -1206,7 +1280,7 @@ function SpreadsheetColumn({
         <textarea
           value={draft}
           onChange={(e) => onDraftChange(e.target.value)}
-          placeholder={`One ${label.toLowerCase()} value per line`}
+          placeholder={placeholder ?? `One ${label.toLowerCase()} value per line`}
           className="mb-2 h-24 w-full resize-none rounded-lg border border-zinc-300 bg-white p-2 text-sm outline-none"
         />
         <button
@@ -1223,7 +1297,12 @@ function SpreadsheetColumn({
                 key={`${label}-${item}`}
                 className="flex items-center gap-2 rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1"
               >
-                <div className="min-w-0 flex-1 truncate text-sm text-zinc-700">{item}</div>
+                <div className="min-w-0 flex-1 text-sm text-zinc-700">
+                  <div className="truncate">{item}</div>
+                  {details?.[item] ? (
+                    <div className="truncate text-xs text-zinc-500">{details[item]}</div>
+                  ) : null}
+                </div>
                 <button
                   type="button"
                   className={buttonClassName("default", false, "h-8 px-2 text-xs")}
@@ -1368,10 +1447,12 @@ function AppSidebar({
 
 function MainDashboard({
   libraries,
+  playConcepts,
   onOpenDeveloper,
   onGameStateChanged,
 }: {
   libraries: Libraries;
+  playConcepts: PlayConcepts;
   onOpenDeveloper: () => void;
   onGameStateChanged: (snapshot: SidebarGameSnapshot) => void;
 }) {
@@ -1826,6 +1907,22 @@ function MainDashboard({
       return;
     }
 
+    if (type === "play" || type === "playTag") {
+      // Move on only when the play has brought its concept with it. Unlinked
+      // plays stay here so the coach can pick one.
+      const removed =
+        type === "play"
+          ? value === form.play || value === form.play2
+          : value === form.playTag;
+      const next = type === "play" ? applyPlayTap(form, value, playConcepts) : form;
+      const complete = Boolean(next.play && (next.runConcept || next.passConcept));
+
+      if (!removed && complete && !form.front && !form.blitz && !form.coverage) {
+        setEntryStep("defense");
+      }
+      return;
+    }
+
     if (type === "runConcept" || type === "passConcept") {
       if (form[type] !== value && !form.front && !form.blitz && !form.coverage) {
         setEntryStep("defense");
@@ -1880,7 +1977,7 @@ function MainDashboard({
     }
 
     if (type === "play") {
-      return { ...prev, ...togglePlayCall(prev, value) };
+      return applyPlayTap(prev, value, playConcepts);
     }
 
     if (type === "playTag") {
@@ -2638,8 +2735,8 @@ setForm((prev) => {
 </div>
 
           <div className="col-span-4 h-full">
-            <div className="mb-2 flex items-center justify-between px-2 text-lg font-bold">
-              <div>
+            <div className="mb-2 flex items-center justify-between gap-3 whitespace-nowrap px-2 text-sm font-bold leading-7 xl:text-lg">
+              <div className="min-w-0 truncate">
                 EFF: <span>{summary.efficiencyLabel}</span>
               </div>
               <div>
@@ -2907,12 +3004,16 @@ setForm((prev) => {
 
 function CallSheetManager({
   libraries,
+  playConcepts,
   setLibraries,
+  setPlayConcepts,
   onGoDashboard,
   onGoReports,
 }: {
   libraries: Libraries;
+  playConcepts: PlayConcepts;
   setLibraries: React.Dispatch<React.SetStateAction<Libraries>>;
+  setPlayConcepts: React.Dispatch<React.SetStateAction<PlayConcepts>>;
   onGoDashboard: () => void;
   onGoReports: () => void;
 }) {
@@ -2937,6 +3038,7 @@ function CallSheetManager({
   async function refreshLibrariesFromCloud(): Promise<void> {
     const cloudLibraries = await loadCloudLibraries();
 
+    setPlayConcepts(getPlayConcepts(cloudLibraries));
     setLibraries({
       formationTag: cloudLibraries.formation
         .filter(isTagItem)
@@ -2995,6 +3097,83 @@ function CallSheetManager({
       setDrafts((prev) => ({ ...prev, [name]: "" }));
     } catch (error) {
       console.error(`Unable to save ${name} library items to cloud`, error);
+      window.alert(
+        error instanceof Error
+          ? `Unable to save to cloud: ${error.message}`
+          : "Unable to save call-sheet items to cloud."
+      );
+    }
+  }
+
+  /**
+   * Saves the Play column. Rows pasted from a spreadsheet as play, RUN or PASS,
+   * concept also link the play to its concept, update plays that already exist,
+   * and add any concept that is missing from the concept columns.
+   */
+  async function savePlayColumn(): Promise<void> {
+    const rows = drafts.play
+      .split(/\r?\n/)
+      .map((line) => ({ line, parsed: parsePlayLine(line) }));
+
+    const invalid = rows.filter((row) => row.parsed === "invalid");
+    if (invalid.length) {
+      window.alert(
+        `Nothing was saved. These rows need a play, RUN or PASS, and a concept:\n${invalid
+          .map((row) => row.line.trim())
+          .join("\n")}`
+      );
+      return;
+    }
+
+    const entries = new Map<string, { name: string; link?: PlayConceptLink }>();
+    rows.forEach(({ parsed }) => {
+      if (parsed && parsed !== "invalid") entries.set(parsed.name.toLowerCase(), parsed);
+    });
+    if (!entries.size) return;
+
+    try {
+      const cloudItems = await loadCloudCallSheetItems();
+      const findItem = (category: LibraryKey, name: string) =>
+        cloudItems.find(
+          (item) =>
+            item.category === category &&
+            !isTagItem(item) &&
+            item.name.trim().toLowerCase() === name.toLowerCase()
+        );
+      let sortOrder = libraries.play.length;
+
+      for (const { name, link } of entries.values()) {
+        let metadata: Record<string, unknown> = {};
+
+        if (link) {
+          const category = link.playType === "Run" ? "runConcept" : "passConcept";
+          let conceptItem = findItem(category, link.concept);
+          if (!conceptItem) {
+            conceptItem = await addCloudCallSheetItem(
+              category,
+              link.concept,
+              cloudItems.filter((item) => item.category === category).length
+            );
+            cloudItems.push(conceptItem);
+          }
+          metadata = { playType: link.playType, concept: conceptItem.name };
+        }
+
+        const existing = findItem("play", name);
+        if (!existing) {
+          await addCloudCallSheetItem("play", name, sortOrder, metadata);
+          sortOrder += 1;
+        } else if (link) {
+          await updateCloudCallSheetItem(existing.id, {
+            metadata: { ...existing.metadata, ...metadata },
+          });
+        }
+      }
+
+      await refreshLibrariesFromCloud();
+      setDrafts((prev) => ({ ...prev, play: "" }));
+    } catch (error) {
+      console.error("Unable to save play library items to cloud", error);
       window.alert(
         error instanceof Error
           ? `Unable to save to cloud: ${error.message}`
@@ -3076,7 +3255,7 @@ function CallSheetManager({
           <SpreadsheetColumn label="Formation" items={libraries.formation} draft={drafts.formation} onDraftChange={(value) => updateDraft("formation", value)} onSave={() => saveLibraryColumn("formation")} onDelete={(value) => deleteLibraryValue("formation", value)} />
           <SpreadsheetColumn label="Motion" items={libraries.motion} draft={drafts.motion} onDraftChange={(value) => updateDraft("motion", value)} onSave={() => saveLibraryColumn("motion")} onDelete={(value) => deleteLibraryValue("motion", value)} />
           <SpreadsheetColumn label="Protection" items={libraries.protection} draft={drafts.protection} onDraftChange={(value) => updateDraft("protection", value)} onSave={() => saveLibraryColumn("protection")} onDelete={(value) => deleteLibraryValue("protection", value)} />
-          <SpreadsheetColumn label="Play" items={libraries.play} draft={drafts.play} onDraftChange={(value) => updateDraft("play", value)} onSave={() => saveLibraryColumn("play")} onDelete={(value) => deleteLibraryValue("play", value)} />
+          <SpreadsheetColumn label="Play" items={libraries.play} details={Object.fromEntries(Object.entries(playConcepts).map(([name, link]) => [name, `${link.playType} | ${link.concept}`]))} placeholder="One play per line, or paste the play, play type and concept columns from a spreadsheet" draft={drafts.play} onDraftChange={(value) => updateDraft("play", value)} onSave={savePlayColumn} onDelete={(value) => deleteLibraryValue("play", value)} />
           <SpreadsheetColumn label="Run / Pass Tag" items={libraries.playTag} draft={drafts.playTag} onDraftChange={(value) => updateDraft("playTag", value)} onSave={() => saveLibraryColumn("playTag")} onDelete={(value) => deleteLibraryValue("playTag", value)} />
           <SpreadsheetColumn label="Run Concept" items={libraries.runConcept} draft={drafts.runConcept} onDraftChange={(value) => updateDraft("runConcept", value)} onSave={() => saveLibraryColumn("runConcept")} onDelete={(value) => deleteLibraryValue("runConcept", value)} />
           <SpreadsheetColumn label="Pass Concept" items={libraries.passConcept} draft={drafts.passConcept} onDraftChange={(value) => updateDraft("passConcept", value)} onSave={() => saveLibraryColumn("passConcept")} onDelete={(value) => deleteLibraryValue("passConcept", value)} />
@@ -4653,6 +4832,7 @@ function DeveloperTestScreen({
 
 export default function CallSheetApp() {
   const [libraries, setLibraries] = useState<Libraries>(defaultLibraries);
+  const [playConcepts, setPlayConcepts] = useState<PlayConcepts>({});
   const [librariesHydrated, setLibrariesHydrated] = useState(false);
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>("dashboard");
   const [playsForReports, setPlaysForReports] = useState<Play[]>([]);
@@ -4705,12 +4885,14 @@ export default function CallSheetApp() {
         const hasCloudData = Object.values(cloudValues).some((items) => items.length > 0);
         if (hasCloudData) {
           setLibraries(normalizeLibraries(cloudValues));
+          setPlayConcepts(getPlayConcepts(cloudLibraries));
         } else {
           const raw = storageKeys
             ? window.localStorage.getItem(storageKeys.callSheet)
             : null;
-          const parsed = raw ? (JSON.parse(raw) as { libraries?: Partial<Libraries> }) : {};
+          const parsed = raw ? (JSON.parse(raw) as { libraries?: Partial<Libraries>; playConcepts?: PlayConcepts }) : {};
           setLibraries(normalizeLibraries(parsed.libraries || defaultLibraries));
+          setPlayConcepts(parsed.playConcepts || {});
         }
       } catch (error) {
         console.error("Unable to load cloud call-sheet libraries; using local cache", error);
@@ -4724,8 +4906,9 @@ export default function CallSheetApp() {
           const raw = storageKeys
             ? window.localStorage.getItem(storageKeys.callSheet)
             : null;
-          const parsed = raw ? (JSON.parse(raw) as { libraries?: Partial<Libraries> }) : {};
+          const parsed = raw ? (JSON.parse(raw) as { libraries?: Partial<Libraries>; playConcepts?: PlayConcepts }) : {};
           setLibraries(normalizeLibraries(parsed.libraries || defaultLibraries));
+          setPlayConcepts(parsed.playConcepts || {});
         } catch {
           setLibraries(normalizeLibraries(defaultLibraries));
         }
@@ -4872,8 +5055,8 @@ export default function CallSheetApp() {
   useEffect(() => {
     if (!librariesHydrated || !storageUserId) return;
     const storageKeys = getUserStorageKeys(storageUserId);
-    window.localStorage.setItem(storageKeys.callSheet, JSON.stringify({ libraries }));
-  }, [libraries, librariesHydrated, storageUserId]);
+    window.localStorage.setItem(storageKeys.callSheet, JSON.stringify({ libraries, playConcepts }));
+  }, [libraries, playConcepts, librariesHydrated, storageUserId]);
 
   useEffect(() => {
     // Reports use the live root snapshot supplied by MainDashboard.
@@ -4890,7 +5073,9 @@ export default function CallSheetApp() {
     secondaryScreenContent = (
       <CallSheetManager
         libraries={libraries}
+        playConcepts={playConcepts}
         setLibraries={setLibraries}
+        setPlayConcepts={setPlayConcepts}
         onGoDashboard={handleOpenDashboard}
         onGoReports={handleOpenReports}
       />
@@ -4964,6 +5149,7 @@ export default function CallSheetApp() {
         >
           <MainDashboard
             libraries={libraries}
+            playConcepts={playConcepts}
             onOpenDeveloper={handleOpenDeveloper}
             onGameStateChanged={(snapshot) => {
               setGameSnapshot(snapshot);

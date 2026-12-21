@@ -27,7 +27,7 @@ import DrawerAuth from "./ui/drawer-auth";
 const LOCAL_CALL_SHEET_KEY = "mft-local-call-sheet-v1";
 const STORAGE_KEY = "mft-game-analytics-v6";
 const TEST_DATASET_KEY = "mft-test-dataset-meta-v1";
-const APP_VERSION = "0.12.6";
+const APP_VERSION = "0.12.7";
 
 function getUserStorageKeys(userId: string) {
   return {
@@ -89,6 +89,8 @@ type PlayForm = {
   motion: string;
   protection: string;
   play: string;
+  // Optional second call on the same snap. Plays saved before v0.12.7 omit it.
+  play2?: string;
   runConcept: string;
   passConcept: string;
   concept: string;
@@ -235,6 +237,7 @@ const defaultForm: PlayForm = {
   motion: "",
   protection: "",
   play: "",
+  play2: "",
   runConcept: "",
   passConcept: "",
   concept: "",
@@ -513,13 +516,39 @@ function isExplosive(
   return false;
 }
 
+/**
+ * One label per snap: "16" for a single call, "16 + 17" for two calls.
+ * Order is tap order, so "16 + 17" and "17 + 16" are different calls.
+ */
+function getPlayLabel(play: Pick<PlayForm, "play" | "play2">): string {
+  return [play.play, play.play2].filter(Boolean).join(" + ");
+}
+
+/**
+ * Applies one tap in the Play column (two calls maximum).
+ * - Tapping a selected call removes it. Removing call 1 moves call 2 up.
+ * - Tapping a third play replaces call 2.
+ */
+function togglePlayCall(
+  current: Pick<PlayForm, "play" | "play2">,
+  value: string
+): { play: string; play2: string } {
+  const first = current.play;
+  const second = current.play2 || "";
+
+  if (value === first) return { play: second, play2: "" };
+  if (value === second) return { play: first, play2: "" };
+  if (!first) return { play: value, play2: "" };
+  return { play: first, play2: value };
+}
+
 function getAnalyticsDimensionValue(
   play: Play,
   dimension: AnalyticsDimension
 ): string {
   switch (dimension) {
     case "play":
-      return String(play.play || "—");
+      return getPlayLabel(play) || "—";
 
     case "concept":
       return String(
@@ -1031,13 +1060,18 @@ function PlaylistColumn({
   label,
   items,
   selectedValue,
+  secondValue,
   onSelect,
 }: {
   label: string;
   items: string[];
   selectedValue: string;
+  // Pass this only for a column that allows two ordered selections.
+  secondValue?: string;
   onSelect: (value: string) => void;
 }) {
+  const showOrder = secondValue !== undefined;
+
   return (
     <div className={panelClassName()}>
       <div className="border-b border-zinc-100 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
@@ -1047,7 +1081,8 @@ function PlaylistColumn({
         <div className="space-y-1">
           {items.length ? (
             items.map((item) => {
-              const active = selectedValue === item;
+              const isSecond = showOrder && secondValue === item;
+              const active = selectedValue === item || isSecond;
               return (
                 <button
                   key={`${label}-${item}`}
@@ -1058,6 +1093,11 @@ function PlaylistColumn({
                     active ? "bg-blue-50 text-blue-700" : "",
                   ].join(" ")}
                 >
+                  {showOrder && active ? (
+                    <span className="mr-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-blue-600 text-[10px] font-bold text-white">
+                      {isSecond ? 2 : 1}
+                    </span>
+                  ) : null}
                   {item}
                 </button>
               );
@@ -1609,10 +1649,10 @@ function MainDashboard({
       form.formation,
       form.motion && form.motion !== "NONE" ? form.motion : "",
       form.protection,
-      form.play,
+      getPlayLabel({ play: form.play, play2: form.play2 }),
     ].filter(Boolean);
     return parts.length ? parts.join(" | ") : "";
-  }, [form.formation, form.motion, form.protection, form.play]);
+  }, [form.formation, form.motion, form.protection, form.play, form.play2]);
 
   const goStatus = useMemo(() => {
     if (!form.hash) {
@@ -1719,7 +1759,7 @@ function MainDashboard({
     }
 
     if (type === "play") {
-      return { ...prev, play: prev.play === value ? "" : value };
+      return { ...prev, ...togglePlayCall(prev, value) };
     }
 
     if (type === "front") {
@@ -1988,6 +2028,7 @@ setForm((prev) => {
       motion: "",
       protection: "",
       play: "",
+      play2: "",
       runConcept: "",
       passConcept: "",
       concept: "",
@@ -2154,7 +2195,7 @@ setForm((prev) => {
         play.hash,
         play.formation,
         play.motion,
-        play.play,
+        getPlayLabel(play),
         play.playType,
         play.result,
         play.yards,
@@ -2633,6 +2674,7 @@ setForm((prev) => {
             label="Play"
             items={libraries.play}
             selectedValue={form.play}
+            secondValue={form.play2 ?? ""}
             onSelect={(value) => applyPlaylistSelection("play", value)}
           />
           <div
@@ -3226,7 +3268,7 @@ function ReportsDashboard({
   const thirdDownBlitzes = thirdDownPlays.filter((play) => Boolean(play.blitz?.trim()));
   const thirdDownBlitzRate = thirdDownPlays.length ? (thirdDownBlitzes.length / thirdDownPlays.length) * 100 : 0;
   const thirdDownRunRows = useMemo(() => aggregateThirdDownRows(plays, (play) => play.playType), [plays]);
-  const thirdDownPlayRows = useMemo(() => aggregateThirdDownRows(plays, (play) => play.play || play.concept || "—"), [plays]);
+  const thirdDownPlayRows = useMemo(() => aggregateThirdDownRows(plays, (play) => getPlayLabel(play) || play.concept || "—"), [plays]);
   const thirdDownFormationRows = useMemo(() => aggregateThirdDownRows(plays, (play) => play.formation), [plays]);
   const thirdDownDistanceRows = useMemo(() => aggregateThirdDownRows(plays, (play) => thirdDownDistanceBucket(play.distance)), [plays]);
   const thirdDownFrontRows = useMemo(() => aggregateThirdDownRows(plays, (play) => play.front), [plays]);
@@ -3501,7 +3543,7 @@ function ReportsDashboard({
     addSection(
       "Converted Third Downs",
       ["Down", "Distance", "Ball On", "Play", "Concept", "Formation", "Front", "Coverage", "Blitz", "Result", "Yards"],
-      thirdDownConversions.map((play) => [play.down, play.distance, formatBallOn(play.ballOn), play.play, play.concept, play.formation, play.front, play.coverage, play.blitz?.trim() || "No Blitz", play.result, play.yards])
+      thirdDownConversions.map((play) => [play.down, play.distance, formatBallOn(play.ballOn), getPlayLabel(play), play.concept, play.formation, play.front, play.coverage, play.blitz?.trim() || "No Blitz", play.result, play.yards])
     );
 
     addSection(
@@ -3589,7 +3631,7 @@ function ReportsDashboard({
                 <thead className="sticky top-0 z-10 bg-zinc-50"><tr className="border-b text-zinc-500"><th className="p-2">D&amp;D</th><th className="p-2">Ball On</th><th className="p-2">Play</th><th className="p-2">Concept</th><th className="p-2">Formation</th><th className="p-2">Front</th><th className="p-2">Coverage</th><th className="p-2">Blitz</th><th className="p-2">Result</th><th className="p-2">Gain</th></tr></thead>
                 <tbody>
                   {thirdDownConversions.length ? thirdDownConversions.map((play) => (
-                    <tr key={`third-conversion-${play.id}`} className="border-b last:border-b-0"><td className="p-2 font-semibold">3rd &amp; {play.distance}</td><td className="p-2">{formatBallOn(play.ballOn)}</td><td className="p-2">{play.play || "—"}</td><td className="p-2">{play.concept || "—"}</td><td className="p-2">{play.formation || "—"}</td><td className="p-2">{play.front || "—"}</td><td className="p-2">{play.coverage || "—"}</td><td className="p-2">{play.blitz?.trim() || "No Blitz"}</td><td className="p-2">{play.result || "—"}</td><td className="p-2">{play.yards}</td></tr>
+                    <tr key={`third-conversion-${play.id}`} className="border-b last:border-b-0"><td className="p-2 font-semibold">3rd &amp; {play.distance}</td><td className="p-2">{formatBallOn(play.ballOn)}</td><td className="p-2">{getPlayLabel(play) || "—"}</td><td className="p-2">{play.concept || "—"}</td><td className="p-2">{play.formation || "—"}</td><td className="p-2">{play.front || "—"}</td><td className="p-2">{play.coverage || "—"}</td><td className="p-2">{play.blitz?.trim() || "No Blitz"}</td><td className="p-2">{play.result || "—"}</td><td className="p-2">{play.yards}</td></tr>
                   )) : <tr><td className="p-3 text-zinc-400" colSpan={10}>No third-down conversions recorded yet.</td></tr>}
                 </tbody>
               </table>
@@ -3838,7 +3880,8 @@ function generateFixedTestGame(
       add({
         quarter: getQuarterForSequence(i + 1, total), series, down, distance, ballOn, hash,
         playType: "Run", formation, motion: i % 4 === 0 ? "JET" : "NONE", protection: "",
-        play, runConcept: concept, passConcept: "", concept, front, blitz, coverage,
+        play, play2: kind === "balanced" && primary && i % 6 === 3 ? "16" : "",
+        runConcept: concept, passConcept: "", concept, front, blitz, coverage,
         result: touchdown ? "Rush TD" : yards === 0 ? "No Gain" : "Rush", yards,
         driveResult: touchdown ? "Touchdown" : "",
       });
@@ -4081,7 +4124,22 @@ function verifyTestAnalytics(
     (row) => row.attempts >= TOP_REPORT_MIN_ATTEMPTS
   );
 
+  const twoCallPlays = plays.filter((play) => Boolean(play.play2));
+  const twoCallLabels = new Set(twoCallPlays.map(getPlayLabel));
+  const playRows = aggregateAnalytics(plays, { groupBy: ["play"] });
+  const playAttempts = playRows.reduce((sum, row) => sum + row.attempts, 0);
+  const twoCallAttempts = playRows
+    .filter((row) => twoCallLabels.has(row.values.play))
+    .reduce((sum, row) => sum + row.attempts, 0);
+
   const tests: VerificationResult[] = [
+    {
+      name: "Two-call snaps",
+      expected: `${plays.length} attempts for ${plays.length} snaps; ${twoCallPlays.length} in two-call rows`,
+      actual: `${playAttempts} attempts; ${twoCallAttempts} in two-call rows`,
+      passed:
+        playAttempts === plays.length && twoCallAttempts === twoCallPlays.length,
+    },
     {
       name: "Minimum report qualification",
       expected: `Every displayed row has ${TOP_REPORT_MIN_ATTEMPTS}+ attempts`,

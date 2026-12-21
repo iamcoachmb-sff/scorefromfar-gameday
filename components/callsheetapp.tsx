@@ -27,7 +27,7 @@ import DrawerAuth from "./ui/drawer-auth";
 const LOCAL_CALL_SHEET_KEY = "mft-local-call-sheet-v1";
 const STORAGE_KEY = "mft-game-analytics-v6";
 const TEST_DATASET_KEY = "mft-test-dataset-meta-v1";
-const APP_VERSION = "0.12.7";
+const APP_VERSION = "0.12.8";
 
 function getUserStorageKeys(userId: string) {
   return {
@@ -63,6 +63,7 @@ const SYSTEM_RESULTS = [
 type ActiveInput =   | "ballOn"   | "down"   | "distance"   | "quarter"   | "series"   | "sequence"   | "resultBallOn";
 
 type LibraryKey =
+  | "formationTag"
   | "formation"
   | "motion"
   | "protection"
@@ -75,6 +76,9 @@ type LibraryKey =
 
 type Libraries = Record<LibraryKey, string[]>;
 
+// Steps of the big-button entry panel, in the order a snap is charted.
+type EntryStep = "call" | "play" | "defense" | "result";
+
 type PlayForm = {
   playNumber: number;
   quarter: number;
@@ -85,6 +89,8 @@ type PlayForm = {
   ballOn: number;
   hash: HashOption;
   playType: PlayType;
+  // Optional tag called before the formation. Plays saved before v0.12.8 omit it.
+  formationTag?: string;
   formation: string;
   motion: string;
   protection: string;
@@ -212,6 +218,7 @@ type ThirdDownComboRow = {
 // =============================================================================
 
 const defaultLibraries: Libraries = {
+  formationTag: [],
   formation: [],
   motion: [],
   protection: [],
@@ -233,6 +240,7 @@ const defaultForm: PlayForm = {
   ballOn: 25,
   hash: "",
   playType: "Run",
+  formationTag: "",
   formation: "",
   motion: "",
   protection: "",
@@ -524,6 +532,13 @@ function getPlayLabel(play: Pick<PlayForm, "play" | "play2">): string {
   return [play.play, play.play2].filter(Boolean).join(" + ");
 }
 
+/** "CIRCUS TRIPLE" for a tagged formation, "TRIPLE" for the base formation. */
+function getFormationLabel(
+  play: Pick<PlayForm, "formation" | "formationTag">
+): string {
+  return [play.formationTag, play.formation].filter(Boolean).join(" ");
+}
+
 /**
  * Applies one tap in the Play column (two calls maximum).
  * - Tapping a selected call removes it. Removing call 1 moves call 2 up.
@@ -559,7 +574,7 @@ function getAnalyticsDimensionValue(
       );
 
     case "formation":
-      return String(play.formation || "—");
+      return getFormationLabel(play) || "—";
 
     case "front":
       return String(play.front || "—");
@@ -758,8 +773,17 @@ function exportFile(filename: string, content: string, type: string): void {
   });
 }
 
+/**
+ * Formation tags are stored in the cloud as formation items with
+ * metadata.formationTag set, so the database needs no new category.
+ */
+function isFormationTagItem(item: { metadata?: Record<string, unknown> | null }): boolean {
+  return item.metadata?.formationTag === true;
+}
+
 function normalizeLibraries(libraries?: Partial<Libraries> | null): Libraries {
   const keys = [
+  "formationTag",
   "formation",
   "motion",
   "protection",
@@ -1023,11 +1047,11 @@ function MiniKpi({
   value: React.ReactNode;
 }) {
   return (
-    <div className="rounded-lg border border-zinc-600 bg-zinc-800 px-2 py-2 text-center shadow-inner">
-      <div className="text-[9px] font-semibold uppercase tracking-wide text-zinc-300">
+    <div className="flex flex-col justify-between rounded-lg border border-zinc-600 bg-zinc-800 px-0.5 py-1 text-center shadow-inner xl:block xl:px-2 xl:py-2">
+      <div className="text-[8px] font-semibold uppercase leading-tight text-zinc-300 xl:text-[9px] xl:leading-normal xl:tracking-wide">
         {label}
       </div>
-      <div className="mt-1 text-xl font-bold text-white">{value}</div>
+      <div className="whitespace-nowrap text-xs font-bold text-white xl:mt-1 xl:whitespace-normal xl:text-xl">{value}</div>
     </div>
   );
 }
@@ -1056,58 +1080,82 @@ function BottomNav({
   );
 }
 
-function PlaylistColumn({
+/**
+ * One category of the entry panel as large touch targets. The list only
+ * scrolls when a library is longer than the panel can show.
+ */
+function EntryButtonGroup({
   label,
   items,
   selectedValue,
   secondValue,
+  span,
+  columns,
+  large = false,
   onSelect,
 }: {
   label: string;
-  items: string[];
+  items: readonly string[];
   selectedValue: string;
-  // Pass this only for a column that allows two ordered selections.
+  // Pass this only for a group that allows two ordered selections.
   secondValue?: string;
+  // Share of the panel width, and how many buttons fit across it.
+  span: number;
+  columns: number;
+  large?: boolean;
   onSelect: (value: string) => void;
 }) {
   const showOrder = secondValue !== undefined;
 
   return (
-    <div className={panelClassName()}>
-      <div className="border-b border-zinc-100 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
+    <section
+      aria-label={label}
+      className="flex min-h-0 min-w-0 flex-col"
+      style={{ flex: `${span} 1 0` }}
+    >
+      <div className="shrink-0 px-1 pb-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-500">
         {label}
       </div>
-      <div className="h-[148px] overflow-y-auto px-2 py-1 xl:h-[240px] xl:py-1.5">
-        <div className="space-y-1">
-          {items.length ? (
-            items.map((item) => {
+      <div className="min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-contain p-0.5">
+        {items.length ? (
+          <div
+            className="grid gap-1.5"
+            style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}
+          >
+            {items.map((item) => {
               const isSecond = showOrder && secondValue === item;
               const active = selectedValue === item || isSecond;
               return (
                 <button
                   key={`${label}-${item}`}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => onSelect(item)}
                   className={[
-                    "flex w-full items-start justify-start rounded-md px-2 py-1 text-left text-xs text-zinc-700 hover:bg-zinc-50",
-                    active ? "bg-blue-50 text-blue-700" : "",
+                    "flex min-w-0 items-center justify-center rounded-xl border px-1 text-center font-semibold leading-tight [overflow-wrap:anywhere]",
+                    large
+                      ? "min-h-[64px] text-base xl:text-lg"
+                      : "min-h-[44px] text-sm xl:min-h-[48px]",
+                    active
+                      ? "border-blue-700 bg-blue-700 text-white"
+                      : "border-zinc-300 bg-white text-zinc-800",
                   ].join(" ")}
                 >
                   {showOrder && active ? (
-                    <span className="mr-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-blue-600 text-[10px] font-bold text-white">
+                    <span className="mr-1 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-white text-xs font-bold text-blue-700">
                       {isSecond ? 2 : 1}
                     </span>
                   ) : null}
                   {item}
                 </button>
               );
-            })
-          ) : (
-            <div className="px-2 py-1 text-sm text-zinc-400">No items</div>
-          )}
-        </div>
+            })}
+          </div>
+        ) : (
+          <div className="px-1 py-2 text-sm text-zinc-500">No items</div>
+        )}
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -1316,6 +1364,7 @@ function MainDashboard({
   const [resultBallOnFreshEdit, setResultBallOnFreshEdit] = useState<boolean>(true);
   const [hydrated, setHydrated] = useState(false);
   const [confirmNewGame, setConfirmNewGame] = useState(false);
+  const [entryStep, setEntryStep] = useState<EntryStep>("call");
   const cloudSaveQueue = useRef<Promise<void>>(Promise.resolve());
   const storageUserIdRef = useRef<string>("");
   const committedStateRef = useRef<{
@@ -1644,15 +1693,32 @@ function MainDashboard({
     };
   }, [plays, form.concept, form.ballOn]);
 
-  const selectedPlayText = useMemo(() => {
-    const parts = [
-      form.formation,
-      form.motion && form.motion !== "NONE" ? form.motion : "",
-      form.protection,
-      getPlayLabel({ play: form.play, play2: form.play2 }),
-    ].filter(Boolean);
-    return parts.length ? parts.join(" | ") : "";
-  }, [form.formation, form.motion, form.protection, form.play, form.play2]);
+  const entrySteps: Array<{ id: EntryStep; label: string; value: string }> = [
+    {
+      id: "call",
+      label: "Formation / Motion / Protection",
+      value: [
+        getFormationLabel(form),
+        form.motion && form.motion !== "NONE" ? form.motion : "",
+        form.protection,
+      ]
+        .filter(Boolean)
+        .join(" | "),
+    },
+    {
+      id: "play",
+      label: "Play / Concept",
+      value: [getPlayLabel(form), form.runConcept || form.passConcept]
+        .filter(Boolean)
+        .join(" | "),
+    },
+    {
+      id: "defense",
+      label: "Defense",
+      value: [form.front, form.blitz, form.coverage].filter(Boolean).join(" | "),
+    },
+    { id: "result", label: "Result", value: form.result },
+  ];
 
   const goStatus = useMemo(() => {
     if (!form.hash) {
@@ -1722,7 +1788,33 @@ function MainDashboard({
     setForm((prev) => ({ ...prev, [name]: value }));
   }
 
+  /**
+   * Moves the entry panel on after the last pick of a step. It stays put when
+   * the pick was a removal or the next step is already filled, so correcting
+   * one field does not send the coach somewhere else.
+   */
+  function advanceEntryStep(type: LibraryKey, value: string): void {
+    if (type === "protection") {
+      if (form.protection !== value && !form.runConcept && !form.passConcept) {
+        setEntryStep("play");
+      }
+      return;
+    }
+
+    if (type === "runConcept" || type === "passConcept") {
+      if (form[type] !== value && !form.front && !form.blitz && !form.coverage) {
+        setEntryStep("defense");
+      }
+      return;
+    }
+
+    if (type === "coverage" && form.coverage !== value && !form.result) {
+      setEntryStep("result");
+    }
+  }
+
   function applyPlaylistSelection(type: LibraryKey, value: string): void {
+  advanceEntryStep(type, value);
   setForm((prev) => {
     if (type === "runConcept") {
       const isDeselecting = prev.runConcept === value;
@@ -1744,6 +1836,10 @@ function MainDashboard({
         playType: "Pass",
         concept: isDeselecting ? "" : value,
       };
+    }
+
+    if (type === "formationTag") {
+      return { ...prev, formationTag: prev.formationTag === value ? "" : value };
     }
 
     if (type === "formation") {
@@ -2024,6 +2120,7 @@ setForm((prev) => {
       ballOn: nextBallOn,
       hash: "",
       yards: 0,
+      formationTag: "",
       formation: "",
       motion: "",
       protection: "",
@@ -2057,6 +2154,7 @@ setForm((prev) => {
     setResultBallOnEntry(formatBallOn(nextBallOn));
     setResultBallOnFreshEdit(true);
     setActiveInput("resultBallOn");
+    setEntryStep("call");
   }
 
   function undoLastPlay(): void {
@@ -2074,6 +2172,7 @@ setForm((prev) => {
     setBallOnFreshEdit(previousSnapshot.ballOnFreshEdit);
     setResultBallOnEntry(previousSnapshot.resultBallOnEntry);
     setResultBallOnFreshEdit(previousSnapshot.resultBallOnFreshEdit);
+    setEntryStep("result");
 
     void persistGameStateNow(
       nextPlays,
@@ -2094,6 +2193,7 @@ setForm((prev) => {
     setForm(nextForm);
     setBallOnEntry(formatBallOn(nextForm.ballOn));
     setBallOnFreshEdit(false);
+    setEntryStep("call");
     setResultBallOnEntry(formatBallOn(nextForm.ballOn));
     setResultBallOnFreshEdit(true);
     setActiveInput("resultBallOn");
@@ -2193,7 +2293,7 @@ setForm((prev) => {
         play.distance,
         formatBallOn(play.ballOn),
         play.hash,
-        play.formation,
+        getFormationLabel(play),
         play.motion,
         getPlayLabel(play),
         play.playType,
@@ -2264,9 +2364,9 @@ setForm((prev) => {
           </div>
         </div>
 
-        <div className="grid h-[272px] shrink-0 grid-cols-12 gap-2 xl:h-auto xl:min-h-[338px] xl:gap-3">
+        <div className="grid h-[296px] shrink-0 grid-cols-12 gap-2 xl:h-auto xl:min-h-[338px] xl:gap-3">
           <div className="col-span-3 h-full">
-            <div className="grid h-full grid-cols-4 gap-2 xl:gap-3">
+            <div className="grid grid-cols-4 content-start gap-2 xl:h-full xl:content-normal xl:gap-3">
               {[
                 "1",
                 "2",
@@ -2443,7 +2543,13 @@ setForm((prev) => {
                 </div>
               </div>
 
-              <div className="mt-3 grid grid-cols-2 gap-3 text-center">
+              <div className="mt-2 flex items-center justify-between gap-2 whitespace-nowrap text-sm font-bold uppercase xl:hidden">
+                <span>{summary.fieldPositionLabel}</span>
+                <span>RUN: {summary.run}</span>
+                <span>PASS: {summary.pass}</span>
+              </div>
+
+              <div className="mt-3 hidden grid-cols-2 gap-3 text-center xl:grid">
                 <div>
                   <div className="text-lg font-medium uppercase tracking-wide text-zinc-100">
                     DOWN & DISTANCE
@@ -2457,7 +2563,7 @@ setForm((prev) => {
                 </div>
               </div>
 
-              <div className="mt-3 flex items-center justify-center gap-5 text-lg font-bold">
+              <div className="mt-3 hidden items-center justify-center gap-5 text-lg font-bold xl:flex">
                 <div className="flex items-center">
                   RUN:
                   <span className="ml-2 inline-flex min-w-[40px] items-center justify-center rounded-md bg-blue-600 px-2 py-1 text-xl text-white">
@@ -2472,7 +2578,7 @@ setForm((prev) => {
                 </div>
               </div>
 
-              <div className="mt-3 grid grid-cols-5 gap-2">
+              <div className="mt-2 grid grid-cols-5 gap-1 xl:mt-3 xl:gap-2">
                 <MiniKpi label="Explosive Plays" value={summary.explosivePlays} />
                 <MiniKpi label="3rd Down" value={summary.thirdDownLabel} />
                 <MiniKpi label="Explosive %" value={summary.explosiveRateLabel} />
@@ -2559,7 +2665,7 @@ setForm((prev) => {
 
               <div className="grid grid-rows-[auto_auto_1fr] gap-2 xl:gap-3">
                 <div className={panelClassName("p-2")}>
-                  <div className="text-sm font-semibold text-zinc-500">RESULT BALL ON</div>
+                  <div className="text-[11px] font-semibold leading-tight text-zinc-500 xl:text-sm xl:leading-normal">RESULT BALL ON</div>
                   <button
   type="button"
   onClick={() => {
@@ -2578,7 +2684,7 @@ setForm((prev) => {
                 </div>
 
                 <div className={panelClassName("p-2")}>
-                  <div className="text-sm font-semibold text-zinc-500">YARDS</div>
+                  <div className="text-[11px] font-semibold leading-tight text-zinc-500 xl:text-sm xl:leading-normal">YARDS</div>
                   <button
                     type="button"
                     onClick={clearResultBallOn}
@@ -2607,122 +2713,150 @@ setForm((prev) => {
           </div>
         </div>
 
-        <div className="h-2 shrink-0 xl:h-8" />
-
-        <div className="grid grid-cols-[1fr_390px] items-start gap-2 xl:grid-cols-[1fr_460px] xl:gap-3">
-          <div className={panelClassName("min-h-[86px] xl:min-h-[116px]")}>
-            <div className="border-b border-zinc-100 px-3 py-2 text-[10px] font-semibold uppercase tracking-wide text-zinc-400 xl:px-4 xl:py-3 xl:text-[11px]">
-              Selected Play
-            </div>
-            <div className="px-3 py-2 xl:px-4 xl:py-4">
-              <div className="text-xl font-medium text-zinc-900 xl:text-2xl">{selectedPlayText || " "}</div>
-            </div>
+        <div className="mt-2 flex min-h-0 flex-1 flex-col gap-2 xl:mt-3">
+          <div className="grid shrink-0 grid-cols-4 gap-2">
+            {entrySteps.map((step, index) => {
+              const current = entryStep === step.id;
+              const missing =
+                (step.id === "play" && goStatus.missing === "concept") ||
+                (step.id === "result" && goStatus.missing === "result");
+              return (
+                <button
+                  key={step.id}
+                  type="button"
+                  aria-pressed={current}
+                  onClick={() => setEntryStep(step.id)}
+                  className={[
+                    "flex h-12 min-w-0 flex-col items-center justify-center rounded-xl border px-2",
+                    current
+                      ? "border-zinc-900 bg-zinc-900 text-white"
+                      : step.value
+                        ? "border-blue-300 bg-blue-100 text-blue-900"
+                        : "border-zinc-300 bg-zinc-200 text-zinc-700",
+                    missing ? "ring-4 ring-yellow-400" : "",
+                  ].join(" ")}
+                >
+                  <span className="max-w-full truncate text-[10px] font-semibold uppercase tracking-wide">
+                    {index + 1}. {step.label}
+                  </span>
+                  {step.value ? (
+                    <span className="max-w-full truncate text-sm font-bold">{step.value}</span>
+                  ) : null}
+                </button>
+              );
+            })}
           </div>
 
-          <div
-            className={[
-              panelClassName(),
-              goStatus.missing === "result" ? "ring-4 ring-yellow-400" : "",
-            ].join(" ")}
-          >
-            <div className="border-b border-zinc-100 px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-400">
-              Result
-            </div>
-            <div className="h-[70px] overflow-y-auto px-2 py-1 xl:h-[100px] xl:py-2">
-              <div className="grid grid-cols-2 gap-1">
-                {SYSTEM_RESULTS.map((item) => {
-                  const active = item === form.result;
-                  return (
-                    <button
-                      key={`result-${item}`}
-                      type="button"
-                      onClick={() => updateField("result", item)}
-                      className={[
-                        "flex w-full items-start justify-start rounded-md px-2 py-1 text-left text-xs text-zinc-700 hover:bg-zinc-50 xl:py-2 xl:text-sm",
-                        active ? "bg-blue-50 text-blue-700" : "",
-                      ].join(" ")}
-                    >
-                      {item}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+          <div className="flex min-h-0 flex-1 gap-3">
+            {entryStep === "call" ? (
+              <>
+                <EntryButtonGroup
+                  label="Formation Tag"
+                  items={libraries.formationTag}
+                  selectedValue={form.formationTag ?? ""}
+                  span={1}
+                  columns={1}
+                  onSelect={(value) => applyPlaylistSelection("formationTag", value)}
+                />
+                <EntryButtonGroup
+                  label="Formation"
+                  items={libraries.formation}
+                  selectedValue={form.formation}
+                  span={4}
+                  columns={4}
+                  onSelect={(value) => applyPlaylistSelection("formation", value)}
+                />
+                <EntryButtonGroup
+                  label="Motion"
+                  items={libraries.motion}
+                  selectedValue={form.motion}
+                  span={1}
+                  columns={1}
+                  onSelect={(value) => applyPlaylistSelection("motion", value)}
+                />
+                <EntryButtonGroup
+                  label="Protection"
+                  items={libraries.protection}
+                  selectedValue={form.protection}
+                  span={2}
+                  columns={2}
+                  onSelect={(value) => applyPlaylistSelection("protection", value)}
+                />
+              </>
+            ) : null}
+
+            {entryStep === "play" ? (
+              <>
+                <EntryButtonGroup
+                  label="Play"
+                  items={libraries.play}
+                  selectedValue={form.play}
+                  secondValue={form.play2 ?? ""}
+                  span={5}
+                  columns={5}
+                  onSelect={(value) => applyPlaylistSelection("play", value)}
+                />
+                <EntryButtonGroup
+                  label="Run Concept"
+                  items={libraries.runConcept}
+                  selectedValue={form.runConcept}
+                  span={1.5}
+                  columns={1}
+                  onSelect={(value) => applyPlaylistSelection("runConcept", value)}
+                />
+                <EntryButtonGroup
+                  label="Pass Concept"
+                  items={libraries.passConcept}
+                  selectedValue={form.passConcept}
+                  span={1.5}
+                  columns={1}
+                  onSelect={(value) => applyPlaylistSelection("passConcept", value)}
+                />
+              </>
+            ) : null}
+
+            {entryStep === "defense" ? (
+              <>
+                <EntryButtonGroup
+                  label="Front"
+                  items={libraries.front}
+                  selectedValue={form.front}
+                  span={3}
+                  columns={3}
+                  onSelect={(value) => applyPlaylistSelection("front", value)}
+                />
+                <EntryButtonGroup
+                  label="Blitz"
+                  items={libraries.blitz}
+                  selectedValue={form.blitz}
+                  span={2}
+                  columns={2}
+                  onSelect={(value) => applyPlaylistSelection("blitz", value)}
+                />
+                <EntryButtonGroup
+                  label="Coverage"
+                  items={libraries.coverage}
+                  selectedValue={form.coverage}
+                  span={3}
+                  columns={3}
+                  onSelect={(value) => applyPlaylistSelection("coverage", value)}
+                />
+              </>
+            ) : null}
+
+            {entryStep === "result" ? (
+              <EntryButtonGroup
+                label="Result"
+                items={SYSTEM_RESULTS}
+                selectedValue={form.result}
+                span={1}
+                columns={5}
+                large
+                onSelect={(value) => updateField("result", value)}
+              />
+            ) : null}
           </div>
         </div>
-
-        <div className="mt-2 grid grid-cols-9 gap-2 xl:mt-3">
-          <PlaylistColumn
-            label="Formation"
-            items={libraries.formation}
-            selectedValue={form.formation}
-            onSelect={(value) => applyPlaylistSelection("formation", value)}
-          />
-          <PlaylistColumn
-            label="Motion"
-            items={libraries.motion}
-            selectedValue={form.motion}
-            onSelect={(value) => applyPlaylistSelection("motion", value)}
-          />
-          <PlaylistColumn
-            label="Protection"
-            items={libraries.protection}
-            selectedValue={form.protection}
-            onSelect={(value) => applyPlaylistSelection("protection", value)}
-          />
-          <PlaylistColumn
-            label="Play"
-            items={libraries.play}
-            selectedValue={form.play}
-            secondValue={form.play2 ?? ""}
-            onSelect={(value) => applyPlaylistSelection("play", value)}
-          />
-          <div
-            className={[
-              "rounded-2xl",
-              goStatus.missing === "concept" ? "ring-4 ring-yellow-400" : "",
-            ].join(" ")}
-          >
-            <PlaylistColumn
-              label="Run Concept"
-              items={libraries.runConcept}
-              selectedValue={form.runConcept}
-              onSelect={(value) => applyPlaylistSelection("runConcept", value)}
-            />
-          </div>
-          <div
-            className={[
-              "rounded-2xl",
-              goStatus.missing === "concept" ? "ring-4 ring-yellow-400" : "",
-            ].join(" ")}
-          >
-            <PlaylistColumn
-              label="Pass Concept"
-              items={libraries.passConcept}
-              selectedValue={form.passConcept}
-              onSelect={(value) => applyPlaylistSelection("passConcept", value)}
-            />
-          </div>
-          <PlaylistColumn
-            label="Front"
-            items={libraries.front}
-            selectedValue={form.front}
-            onSelect={(value) => applyPlaylistSelection("front", value)}
-          />
-          <PlaylistColumn
-            label="Blitz"
-            items={libraries.blitz}
-            selectedValue={form.blitz}
-            onSelect={(value) => applyPlaylistSelection("blitz", value)}
-          />
-          <PlaylistColumn
-            label="Coverage"
-            items={libraries.coverage}
-            selectedValue={form.coverage}
-            onSelect={(value) => applyPlaylistSelection("coverage", value)}
-          />
-        </div>
-
       </div>
     </div>
   );
@@ -2745,6 +2879,7 @@ function CallSheetManager({
   onGoReports: () => void;
 }) {
   const [drafts, setDrafts] = useState<Record<LibraryKey, string>>({
+  formationTag: "",
   formation: "",
   motion: "",
   protection: "",
@@ -2764,7 +2899,12 @@ function CallSheetManager({
     const cloudLibraries = await loadCloudLibraries();
 
     setLibraries({
-      formation: cloudLibraries.formation.map((item) => item.name),
+      formationTag: cloudLibraries.formation
+        .filter(isFormationTagItem)
+        .map((item) => item.name),
+      formation: cloudLibraries.formation
+        .filter((item) => !isFormationTagItem(item))
+        .map((item) => item.name),
       motion: cloudLibraries.motion.map((item) => item.name),
       protection: cloudLibraries.protection.map((item) => item.name),
       play: cloudLibraries.play.map((item) => item.name),
@@ -2800,9 +2940,10 @@ function CallSheetManager({
     try {
       for (let index = 0; index < newValues.length; index += 1) {
         await addCloudCallSheetItem(
-          name,
+          name === "formationTag" ? "formation" : name,
           newValues[index],
-          (libraries[name]?.length || 0) + index
+          (libraries[name]?.length || 0) + index,
+          name === "formationTag" ? { formationTag: true } : {}
         );
       }
 
@@ -2826,7 +2967,8 @@ function CallSheetManager({
       const cloudItems = await loadCloudCallSheetItems();
       const matchingItem = cloudItems.find(
         (item) =>
-          item.category === name &&
+          item.category === (name === "formationTag" ? "formation" : name) &&
+          isFormationTagItem(item) === (name === "formationTag") &&
           item.name.trim().toLowerCase() === value.trim().toLowerCase()
       );
 
@@ -2886,6 +3028,7 @@ function CallSheetManager({
         </div>
 
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-5">
+          <SpreadsheetColumn label="Formation Tag" items={libraries.formationTag} draft={drafts.formationTag} onDraftChange={(value) => updateDraft("formationTag", value)} onSave={() => saveLibraryColumn("formationTag")} onDelete={(value) => deleteLibraryValue("formationTag", value)} />
           <SpreadsheetColumn label="Formation" items={libraries.formation} draft={drafts.formation} onDraftChange={(value) => updateDraft("formation", value)} onSave={() => saveLibraryColumn("formation")} onDelete={(value) => deleteLibraryValue("formation", value)} />
           <SpreadsheetColumn label="Motion" items={libraries.motion} draft={drafts.motion} onDraftChange={(value) => updateDraft("motion", value)} onSave={() => saveLibraryColumn("motion")} onDelete={(value) => deleteLibraryValue("motion", value)} />
           <SpreadsheetColumn label="Protection" items={libraries.protection} draft={drafts.protection} onDraftChange={(value) => updateDraft("protection", value)} onSave={() => saveLibraryColumn("protection")} onDelete={(value) => deleteLibraryValue("protection", value)} />
@@ -3269,7 +3412,7 @@ function ReportsDashboard({
   const thirdDownBlitzRate = thirdDownPlays.length ? (thirdDownBlitzes.length / thirdDownPlays.length) * 100 : 0;
   const thirdDownRunRows = useMemo(() => aggregateThirdDownRows(plays, (play) => play.playType), [plays]);
   const thirdDownPlayRows = useMemo(() => aggregateThirdDownRows(plays, (play) => getPlayLabel(play) || play.concept || "—"), [plays]);
-  const thirdDownFormationRows = useMemo(() => aggregateThirdDownRows(plays, (play) => play.formation), [plays]);
+  const thirdDownFormationRows = useMemo(() => aggregateThirdDownRows(plays, (play) => getFormationLabel(play)), [plays]);
   const thirdDownDistanceRows = useMemo(() => aggregateThirdDownRows(plays, (play) => thirdDownDistanceBucket(play.distance)), [plays]);
   const thirdDownFrontRows = useMemo(() => aggregateThirdDownRows(plays, (play) => play.front), [plays]);
   const thirdDownCoverageRows = useMemo(() => aggregateThirdDownRows(plays, (play) => play.coverage), [plays]);
@@ -3543,7 +3686,7 @@ function ReportsDashboard({
     addSection(
       "Converted Third Downs",
       ["Down", "Distance", "Ball On", "Play", "Concept", "Formation", "Front", "Coverage", "Blitz", "Result", "Yards"],
-      thirdDownConversions.map((play) => [play.down, play.distance, formatBallOn(play.ballOn), getPlayLabel(play), play.concept, play.formation, play.front, play.coverage, play.blitz?.trim() || "No Blitz", play.result, play.yards])
+      thirdDownConversions.map((play) => [play.down, play.distance, formatBallOn(play.ballOn), getPlayLabel(play), play.concept, getFormationLabel(play), play.front, play.coverage, play.blitz?.trim() || "No Blitz", play.result, play.yards])
     );
 
     addSection(
@@ -3631,7 +3774,7 @@ function ReportsDashboard({
                 <thead className="sticky top-0 z-10 bg-zinc-50"><tr className="border-b text-zinc-500"><th className="p-2">D&amp;D</th><th className="p-2">Ball On</th><th className="p-2">Play</th><th className="p-2">Concept</th><th className="p-2">Formation</th><th className="p-2">Front</th><th className="p-2">Coverage</th><th className="p-2">Blitz</th><th className="p-2">Result</th><th className="p-2">Gain</th></tr></thead>
                 <tbody>
                   {thirdDownConversions.length ? thirdDownConversions.map((play) => (
-                    <tr key={`third-conversion-${play.id}`} className="border-b last:border-b-0"><td className="p-2 font-semibold">3rd &amp; {play.distance}</td><td className="p-2">{formatBallOn(play.ballOn)}</td><td className="p-2">{getPlayLabel(play) || "—"}</td><td className="p-2">{play.concept || "—"}</td><td className="p-2">{play.formation || "—"}</td><td className="p-2">{play.front || "—"}</td><td className="p-2">{play.coverage || "—"}</td><td className="p-2">{play.blitz?.trim() || "No Blitz"}</td><td className="p-2">{play.result || "—"}</td><td className="p-2">{play.yards}</td></tr>
+                    <tr key={`third-conversion-${play.id}`} className="border-b last:border-b-0"><td className="p-2 font-semibold">3rd &amp; {play.distance}</td><td className="p-2">{formatBallOn(play.ballOn)}</td><td className="p-2">{getPlayLabel(play) || "—"}</td><td className="p-2">{play.concept || "—"}</td><td className="p-2">{getFormationLabel(play) || "—"}</td><td className="p-2">{play.front || "—"}</td><td className="p-2">{play.coverage || "—"}</td><td className="p-2">{play.blitz?.trim() || "No Blitz"}</td><td className="p-2">{play.result || "—"}</td><td className="p-2">{play.yards}</td></tr>
                   )) : <tr><td className="p-3 text-zinc-400" colSpan={10}>No third-down conversions recorded yet.</td></tr>}
                 </tbody>
               </table>
@@ -4493,7 +4636,12 @@ export default function CallSheetApp() {
         if (!isMounted) return;
 
         const cloudValues: Libraries = {
-          formation: cloudLibraries.formation.map((item) => item.name),
+          formationTag: cloudLibraries.formation
+            .filter(isFormationTagItem)
+            .map((item) => item.name),
+          formation: cloudLibraries.formation
+            .filter((item) => !isFormationTagItem(item))
+            .map((item) => item.name),
           motion: cloudLibraries.motion.map((item) => item.name),
           protection: cloudLibraries.protection.map((item) => item.name),
           play: cloudLibraries.play.map((item) => item.name),

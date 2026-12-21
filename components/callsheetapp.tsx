@@ -68,6 +68,7 @@ type LibraryKey =
   | "motion"
   | "protection"
   | "play"
+  | "playTag"
   | "runConcept"
   | "passConcept"
   | "front"
@@ -97,6 +98,8 @@ type PlayForm = {
   play: string;
   // Optional second call on the same snap. Plays saved before v0.12.7 omit it.
   play2?: string;
+  // Optional run or pass tag. Plays saved before v0.12.8 omit it.
+  playTag?: string;
   runConcept: string;
   passConcept: string;
   concept: string;
@@ -223,6 +226,7 @@ const defaultLibraries: Libraries = {
   motion: [],
   protection: [],
   play: [],
+  playTag: [],
   runConcept: [],
   passConcept: [],
   front: [],
@@ -246,6 +250,7 @@ const defaultForm: PlayForm = {
   protection: "",
   play: "",
   play2: "",
+  playTag: "",
   runConcept: "",
   passConcept: "",
   concept: "",
@@ -528,8 +533,13 @@ function isExplosive(
  * One label per snap: "16" for a single call, "16 + 17" for two calls.
  * Order is tap order, so "16 + 17" and "17 + 16" are different calls.
  */
-function getPlayLabel(play: Pick<PlayForm, "play" | "play2">): string {
-  return [play.play, play.play2].filter(Boolean).join(" + ");
+function getPlayLabel(
+  play: Pick<PlayForm, "play" | "play2" | "playTag">
+): string {
+  const calls = [play.play, play.play2].filter(Boolean).join(" + ");
+  // Runs are numbered and called tag-last ("10 CAB"); passes tag-first ("STING RIVER").
+  const parts = /^\d/.test(calls) ? [calls, play.playTag] : [play.playTag, calls];
+  return parts.filter(Boolean).join(" ");
 }
 
 /** "CIRCUS TRIPLE" for a tagged formation, "TRIPLE" for the base formation. */
@@ -774,11 +784,21 @@ function exportFile(filename: string, content: string, type: string): void {
 }
 
 /**
- * Formation tags are stored in the cloud as formation items with
- * metadata.formationTag set, so the database needs no new category.
+ * Tags are stored in the cloud as formation or play items with a metadata
+ * flag, so the database needs no new category.
  */
-function isFormationTagItem(item: { metadata?: Record<string, unknown> | null }): boolean {
-  return item.metadata?.formationTag === true;
+function getCloudCategory(name: LibraryKey): Exclude<LibraryKey, "formationTag" | "playTag"> {
+  if (name === "formationTag") return "formation";
+  if (name === "playTag") return "play";
+  return name;
+}
+
+function isTagItem(item: { metadata?: Record<string, unknown> | null }): boolean {
+  return item.metadata?.isTag === true;
+}
+
+function isTagLibrary(name: LibraryKey): boolean {
+  return name === "formationTag" || name === "playTag";
 }
 
 function normalizeLibraries(libraries?: Partial<Libraries> | null): Libraries {
@@ -788,6 +808,7 @@ function normalizeLibraries(libraries?: Partial<Libraries> | null): Libraries {
   "motion",
   "protection",
   "play",
+  "playTag",
   "runConcept",
   "passConcept",
   "front",
@@ -1113,7 +1134,7 @@ function EntryButtonGroup({
       className="flex min-h-0 min-w-0 flex-col"
       style={{ flex: `${span} 1 0` }}
     >
-      <div className="shrink-0 px-1 pb-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-500">
+      <div className="shrink-0 whitespace-nowrap px-1 pb-1 text-[10px] font-semibold uppercase text-zinc-500 xl:text-[11px]">
         {label}
       </div>
       <div className="min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-contain p-0.5">
@@ -1125,6 +1146,8 @@ function EntryButtonGroup({
             {items.map((item) => {
               const isSecond = showOrder && secondValue === item;
               const active = selectedValue === item || isSecond;
+              // Long single words would break mid-word at 10 and 11-inch sizes.
+              const hasLongWord = item.split(/\s+/).some((word) => word.length > 6);
               return (
                 <button
                   key={`${label}-${item}`}
@@ -1135,7 +1158,9 @@ function EntryButtonGroup({
                     "flex min-w-0 items-center justify-center rounded-xl border px-1 text-center font-semibold leading-tight [overflow-wrap:anywhere]",
                     large
                       ? "min-h-[64px] text-base xl:text-lg"
-                      : "min-h-[44px] text-sm xl:min-h-[48px]",
+                      : `min-h-[44px] xl:min-h-[48px] xl:text-sm ${
+                          hasLongWord ? "text-[11px]" : "text-[13px]"
+                        }`,
                     active
                       ? "border-blue-700 bg-blue-700 text-white"
                       : "border-zinc-300 bg-white text-zinc-800",
@@ -1858,6 +1883,10 @@ function MainDashboard({
       return { ...prev, ...togglePlayCall(prev, value) };
     }
 
+    if (type === "playTag") {
+      return { ...prev, playTag: prev.playTag === value ? "" : value };
+    }
+
     if (type === "front") {
       return { ...prev, front: prev.front === value ? "" : value };
     }
@@ -2126,6 +2155,7 @@ setForm((prev) => {
       protection: "",
       play: "",
       play2: "",
+      playTag: "",
       runConcept: "",
       passConcept: "",
       concept: "",
@@ -2747,7 +2777,7 @@ setForm((prev) => {
             })}
           </div>
 
-          <div className="flex min-h-0 flex-1 gap-3">
+          <div className="flex min-h-0 flex-1 gap-2 xl:gap-3">
             {entryStep === "call" ? (
               <>
                 <EntryButtonGroup
@@ -2762,24 +2792,24 @@ setForm((prev) => {
                   label="Formation"
                   items={libraries.formation}
                   selectedValue={form.formation}
-                  span={4}
-                  columns={4}
+                  span={8}
+                  columns={8}
                   onSelect={(value) => applyPlaylistSelection("formation", value)}
                 />
                 <EntryButtonGroup
                   label="Motion"
                   items={libraries.motion}
                   selectedValue={form.motion}
-                  span={1}
-                  columns={1}
+                  span={2.2}
+                  columns={2}
                   onSelect={(value) => applyPlaylistSelection("motion", value)}
                 />
                 <EntryButtonGroup
                   label="Protection"
                   items={libraries.protection}
                   selectedValue={form.protection}
-                  span={2}
-                  columns={2}
+                  span={1}
+                  columns={1}
                   onSelect={(value) => applyPlaylistSelection("protection", value)}
                 />
               </>
@@ -2792,23 +2822,31 @@ setForm((prev) => {
                   items={libraries.play}
                   selectedValue={form.play}
                   secondValue={form.play2 ?? ""}
-                  span={5}
-                  columns={5}
+                  span={7}
+                  columns={7}
                   onSelect={(value) => applyPlaylistSelection("play", value)}
+                />
+                <EntryButtonGroup
+                  label="Run / Pass Tag"
+                  items={libraries.playTag}
+                  selectedValue={form.playTag ?? ""}
+                  span={2}
+                  columns={2}
+                  onSelect={(value) => applyPlaylistSelection("playTag", value)}
                 />
                 <EntryButtonGroup
                   label="Run Concept"
                   items={libraries.runConcept}
                   selectedValue={form.runConcept}
-                  span={1.5}
-                  columns={1}
+                  span={2.6}
+                  columns={2}
                   onSelect={(value) => applyPlaylistSelection("runConcept", value)}
                 />
                 <EntryButtonGroup
                   label="Pass Concept"
                   items={libraries.passConcept}
                   selectedValue={form.passConcept}
-                  span={1.5}
+                  span={1.3}
                   columns={1}
                   onSelect={(value) => applyPlaylistSelection("passConcept", value)}
                 />
@@ -2884,6 +2922,7 @@ function CallSheetManager({
   motion: "",
   protection: "",
   play: "",
+  playTag: "",
   runConcept: "",
   passConcept: "",
   front: "",
@@ -2900,14 +2939,19 @@ function CallSheetManager({
 
     setLibraries({
       formationTag: cloudLibraries.formation
-        .filter(isFormationTagItem)
+        .filter(isTagItem)
         .map((item) => item.name),
       formation: cloudLibraries.formation
-        .filter((item) => !isFormationTagItem(item))
+        .filter((item) => !isTagItem(item))
         .map((item) => item.name),
       motion: cloudLibraries.motion.map((item) => item.name),
       protection: cloudLibraries.protection.map((item) => item.name),
-      play: cloudLibraries.play.map((item) => item.name),
+      play: cloudLibraries.play
+        .filter((item) => !isTagItem(item))
+        .map((item) => item.name),
+      playTag: cloudLibraries.play
+        .filter(isTagItem)
+        .map((item) => item.name),
       runConcept: cloudLibraries.runConcept.map((item) => item.name),
       passConcept: cloudLibraries.passConcept.map((item) => item.name),
       front: cloudLibraries.front.map((item) => item.name),
@@ -2940,10 +2984,10 @@ function CallSheetManager({
     try {
       for (let index = 0; index < newValues.length; index += 1) {
         await addCloudCallSheetItem(
-          name === "formationTag" ? "formation" : name,
+          getCloudCategory(name),
           newValues[index],
           (libraries[name]?.length || 0) + index,
-          name === "formationTag" ? { formationTag: true } : {}
+          isTagLibrary(name) ? { isTag: true } : {}
         );
       }
 
@@ -2967,8 +3011,8 @@ function CallSheetManager({
       const cloudItems = await loadCloudCallSheetItems();
       const matchingItem = cloudItems.find(
         (item) =>
-          item.category === (name === "formationTag" ? "formation" : name) &&
-          isFormationTagItem(item) === (name === "formationTag") &&
+          item.category === getCloudCategory(name) &&
+          isTagItem(item) === isTagLibrary(name) &&
           item.name.trim().toLowerCase() === value.trim().toLowerCase()
       );
 
@@ -3033,6 +3077,7 @@ function CallSheetManager({
           <SpreadsheetColumn label="Motion" items={libraries.motion} draft={drafts.motion} onDraftChange={(value) => updateDraft("motion", value)} onSave={() => saveLibraryColumn("motion")} onDelete={(value) => deleteLibraryValue("motion", value)} />
           <SpreadsheetColumn label="Protection" items={libraries.protection} draft={drafts.protection} onDraftChange={(value) => updateDraft("protection", value)} onSave={() => saveLibraryColumn("protection")} onDelete={(value) => deleteLibraryValue("protection", value)} />
           <SpreadsheetColumn label="Play" items={libraries.play} draft={drafts.play} onDraftChange={(value) => updateDraft("play", value)} onSave={() => saveLibraryColumn("play")} onDelete={(value) => deleteLibraryValue("play", value)} />
+          <SpreadsheetColumn label="Run / Pass Tag" items={libraries.playTag} draft={drafts.playTag} onDraftChange={(value) => updateDraft("playTag", value)} onSave={() => saveLibraryColumn("playTag")} onDelete={(value) => deleteLibraryValue("playTag", value)} />
           <SpreadsheetColumn label="Run Concept" items={libraries.runConcept} draft={drafts.runConcept} onDraftChange={(value) => updateDraft("runConcept", value)} onSave={() => saveLibraryColumn("runConcept")} onDelete={(value) => deleteLibraryValue("runConcept", value)} />
           <SpreadsheetColumn label="Pass Concept" items={libraries.passConcept} draft={drafts.passConcept} onDraftChange={(value) => updateDraft("passConcept", value)} onSave={() => saveLibraryColumn("passConcept")} onDelete={(value) => deleteLibraryValue("passConcept", value)} />
           <SpreadsheetColumn label="Front" items={libraries.front} draft={drafts.front} onDraftChange={(value) => updateDraft("front", value)} onSave={() => saveLibraryColumn("front")} onDelete={(value) => deleteLibraryValue("front", value)} />
@@ -4637,14 +4682,19 @@ export default function CallSheetApp() {
 
         const cloudValues: Libraries = {
           formationTag: cloudLibraries.formation
-            .filter(isFormationTagItem)
+            .filter(isTagItem)
             .map((item) => item.name),
           formation: cloudLibraries.formation
-            .filter((item) => !isFormationTagItem(item))
+            .filter((item) => !isTagItem(item))
             .map((item) => item.name),
           motion: cloudLibraries.motion.map((item) => item.name),
           protection: cloudLibraries.protection.map((item) => item.name),
-          play: cloudLibraries.play.map((item) => item.name),
+          play: cloudLibraries.play
+            .filter((item) => !isTagItem(item))
+            .map((item) => item.name),
+          playTag: cloudLibraries.play
+            .filter(isTagItem)
+            .map((item) => item.name),
           runConcept: cloudLibraries.runConcept.map((item) => item.name),
           passConcept: cloudLibraries.passConcept.map((item) => item.name),
           front: cloudLibraries.front.map((item) => item.name),

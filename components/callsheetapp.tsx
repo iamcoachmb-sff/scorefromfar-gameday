@@ -405,6 +405,57 @@ function parseBallOn(displayValue: string): number {
   return clampFieldPosition(numeric);
 }
 
+function isTouchdownResult(result: string): boolean {
+  const normalized = String(result || "").trim().toLowerCase();
+  return (
+    normalized === "touchdown" ||
+    normalized === "rush td" ||
+    normalized === "complete td" ||
+    normalized === "complete, td"
+  );
+}
+
+type FieldSide = "" | "+" | "-";
+
+/**
+ * Adds a keypad digit to a yard line. `side` is the + or - the coach tapped for
+ * this entry; without one, the entry keeps the side it already shows. A leading
+ * zero is kept ("-0") so that 0, 5 enters the 5.
+ */
+function appendYardLineDigit(
+  currentEntry: string,
+  freshEdit: boolean,
+  side: FieldSide,
+  digit: string
+): string {
+  const raw = currentEntry.trim();
+  const sign = side || (raw.startsWith("+") ? "+" : "-");
+  const existingDigits = freshEdit || raw === "50" ? "" : raw.replace(/^[+-]/, "");
+  const yardLine = Number(`${existingDigits}${digit}`.slice(0, 2));
+
+  return yardLine >= 50 ? "50" : `${sign}${yardLine}`;
+}
+
+function applyYardLineSide(currentEntry: string, side: "+" | "-"): string {
+  const raw = currentEntry.trim();
+  return raw === "50" ? raw : `${side}${raw.replace(/^[+-]/, "")}`;
+}
+
+function isYardLineComplete(entry: string): boolean {
+  return entry === "50" || Number(entry.replace(/^[+-]/, "")) > 0;
+}
+
+/**
+ * True when a yard line typed without + or - could be on either side of the 50:
+ * the other side is a normal gain or loss, or this side is an unusual loss.
+ */
+function isYardLineSideUnclear(entry: string, ballOn: number): boolean {
+  if (entry === "50" || !isYardLineComplete(entry)) return false;
+  const spot = parseBallOn(entry);
+  const otherSideYards = 100 - spot - ballOn;
+  return (otherSideYards >= -10 && otherSideYards <= 20) || spot - ballOn < -10;
+}
+
 // =============================================================================
 // 5. FOOTBALL AND ANALYTICS HELPERS
 // Put reusable football calculations here. These functions should not render UI.
@@ -542,8 +593,10 @@ function getPlayLabel(
   play: Pick<PlayForm, "play" | "play2" | "playTag">
 ): string {
   const calls = [play.play, play.play2].filter(Boolean).join(" + ");
-  // Runs are numbered and called tag-last ("10 CAB"); passes tag-first ("STING RIVER").
-  const parts = /^\d/.test(calls) ? [calls, play.playTag] : [play.playTag, calls];
+  // The tag is called last on numbered runs ("10 CAB") and for a single letter
+  // ("STREAK X"), and first on other passes ("STING RIVER").
+  const tagLast = /^\d/.test(calls) || /^[A-Z]$/i.test(play.playTag || "");
+  const parts = tagLast ? [calls, play.playTag] : [play.playTag, calls];
   return parts.filter(Boolean).join(" ");
 }
 
@@ -554,21 +607,31 @@ function getFormationLabel(
   return [play.formationTag, play.formation].filter(Boolean).join(" ");
 }
 
+/** Uses the saved play type; a play without one is a run when it is numbered. */
+function isRunCall(value: string, playConcepts: PlayConcepts): boolean {
+  const playType = playConcepts[value]?.playType;
+  return playType ? playType === "Run" : /^\d/.test(value);
+}
+
 /**
- * Applies one tap in the Play column (two calls maximum).
+ * Applies one tap in the Play column. A run is one play; a pass can be two.
  * - Tapping a selected call removes it. Removing call 1 moves call 2 up.
- * - Tapping a third play replaces call 2.
+ * - Tapping a run, or any play while a run is selected, replaces the selection.
+ * - Tapping a third pass replaces call 2.
  */
 function togglePlayCall(
   current: Pick<PlayForm, "play" | "play2">,
-  value: string
+  value: string,
+  playConcepts: PlayConcepts
 ): { play: string; play2: string } {
   const first = current.play;
   const second = current.play2 || "";
 
   if (value === first) return { play: second, play2: "" };
   if (value === second) return { play: first, play2: "" };
-  if (!first) return { play: value, play2: "" };
+  if (!first || isRunCall(first, playConcepts) || isRunCall(value, playConcepts)) {
+    return { play: value, play2: "" };
+  }
   return { play: first, play2: value };
 }
 
@@ -853,14 +916,23 @@ function applyPlayTap(
   value: string,
   playConcepts: PlayConcepts
 ): PlayForm {
-  const calls = togglePlayCall(form, value);
+  const calls = togglePlayCall(form, value, playConcepts);
   const next: PlayForm = { ...form, ...calls };
   const current = form.runConcept || form.passConcept;
   const filled = playConcepts[form.play]?.concept;
 
-  if (calls.play === form.play || (current && current !== filled)) return next;
+  if (calls.play === form.play) return next;
 
   const link = playConcepts[calls.play];
+  // A concept picked by hand stays, unless the play it was picked for has been
+  // swapped for one with its own concept or for the other type of play.
+  const swapped = Boolean(form.play) && calls.play === value;
+  const outdated =
+    swapped &&
+    (Boolean(link) ||
+      isRunCall(form.play, playConcepts) !== isRunCall(value, playConcepts));
+  if (current && current !== filled && !outdated) return next;
+
   return {
     ...next,
     runConcept: link?.playType === "Run" ? link.concept : "",
@@ -1468,6 +1540,10 @@ function MainDashboard({
     formatBallOn(defaultForm.ballOn)
   );
   const [resultBallOnFreshEdit, setResultBallOnFreshEdit] = useState<boolean>(true);
+  // The + or - tapped for the yard line being entered, if any.
+  const [ballOnSide, setBallOnSide] = useState<FieldSide>("");
+  const [resultBallOnSide, setResultBallOnSide] = useState<FieldSide>("");
+  const undoingRef = useRef(false);
   const [hydrated, setHydrated] = useState(false);
   const [confirmNewGame, setConfirmNewGame] = useState(false);
   const [entryStep, setEntryStep] = useState<EntryStep>("call");
@@ -1756,10 +1832,17 @@ function MainDashboard({
   }, [hydrated]);
 
   useEffect(() => {
+    // Undo brings back its own Result Ball On.
+    if (undoingRef.current) {
+      undoingRef.current = false;
+      return;
+    }
+
     const formatted = formatBallOn(form.ballOn);
     setBallOnEntry(formatted);
     setResultBallOnEntry(formatted);
     setResultBallOnFreshEdit(true);
+    setResultBallOnSide("");
   }, [form.ballOn]);
 
   const summary = useMemo(() => {
@@ -1875,6 +1958,31 @@ function MainDashboard({
       } as const;
     }
 
+    const isTouchdown = isTouchdownResult(form.result);
+
+    if (!isTouchdown && !isYardLineComplete(resultBallOnEntry)) {
+      return {
+        ready: false,
+        message: "CHECK YARD LINE",
+        missing: "resultBallOn",
+      } as const;
+    }
+
+    if (
+      !isTouchdown &&
+      form.result !== "Incomplete" &&
+      form.result !== "No Gain" &&
+      !resultBallOnFreshEdit &&
+      !resultBallOnSide &&
+      isYardLineSideUnclear(resultBallOnEntry, form.ballOn)
+    ) {
+      return {
+        ready: false,
+        message: "TAP + OR -",
+        missing: "side",
+      } as const;
+    }
+
     return {
       ready: true,
       message: "GO",
@@ -1888,6 +1996,9 @@ function MainDashboard({
     form.down,
     form.distance,
     form.ballOn,
+    resultBallOnEntry,
+    resultBallOnFreshEdit,
+    resultBallOnSide,
   ]);
 
   function updateField<K extends keyof PlayForm>(name: K, value: PlayForm[K]): void {
@@ -2000,50 +2111,28 @@ function MainDashboard({
   });
 }
 
-   function appendSignedFieldDigit(
-  currentEntry: string,
-  freshEdit: boolean,
-  digit: string
-): string {
-  const raw = currentEntry.trim();
-
-  let sign: "+" | "-";
-  if (raw.startsWith("+")) {
-    sign = "+";
-  } else {
-    sign = "-";
-  }
-
-  const existingDigits = raw === "50" ? "" : raw.replace(/^[+-]/, "");
-  const nextDigits = freshEdit
-    ? digit
-    : `${existingDigits}${digit}`.replace(/\D/g, "").slice(0, 2);
-
-  const numericValue = Number(nextDigits || 0);
-
-  if (numericValue >= 50) return "50";
-
-  const clamped = Math.max(1, Math.min(49, numericValue || 25));
-  return `${sign}${clamped}`;
-}
-
-  function appendDigit(digit: string): void {
-  if (activeInput === "ballOn") {
-    const nextEntry = appendSignedFieldDigit(ballOnEntry, ballOnFreshEdit, digit);
+  function appendDigit(digit: string, input: ActiveInput = activeInput): void {
+  if (input === "ballOn") {
+    const nextEntry = appendYardLineDigit(
+      ballOnEntry,
+      ballOnFreshEdit,
+      ballOnSide,
+      digit
+    );
 
     setBallOnEntry(nextEntry);
-    setForm((prev) => ({
-      ...prev,
-      ballOn: parseBallOn(nextEntry),
-    }));
+    if (isYardLineComplete(nextEntry)) {
+      updateField("ballOn", parseBallOn(nextEntry));
+    }
     setBallOnFreshEdit(false);
     return;
   }
 
-  if (activeInput === "resultBallOn") {
-    const nextEntry = appendSignedFieldDigit(
+  if (input === "resultBallOn") {
+    const nextEntry = appendYardLineDigit(
       resultBallOnEntry,
       resultBallOnFreshEdit,
+      resultBallOnSide,
       digit
     );
 
@@ -2052,7 +2141,7 @@ function MainDashboard({
     return;
   }
     
-if (activeInput === "down") {
+if (input === "down") {
   const nextDown = Number(digit);
 
   if (nextDown < 1 || nextDown > 4) {
@@ -2067,7 +2156,7 @@ if (activeInput === "down") {
   return;
 }
 
-if (activeInput === "distance") {
+if (input === "distance") {
   setForm((prev) => {
     const currentDistance = String(prev.distance ?? "");
 
@@ -2092,7 +2181,7 @@ if (activeInput === "distance") {
 }
 
 setForm((prev) => {
-  const current = String(prev[activeInput] ?? "");
+  const current = String(prev[input] ?? "");
   const normalized = current === "0" ? "" : current;
   const nextNum = Number(`${normalized}${digit}`);
 
@@ -2102,61 +2191,50 @@ setForm((prev) => {
 
   return {
     ...prev,
-    [activeInput]: nextNum,
+    [input]: nextNum,
   };
 });
 }
   
-  function applySign(sign: "+" | "-"): void {
-  if (activeInput === "ballOn") {
-    const raw = ballOnEntry.trim();
-    const currentDigits = raw === "50" ? "50" : raw.replace(/^[+-]/, "") || "25";
-    const numericValue = Number(currentDigits || 25);
-    const nextEntry =
-      numericValue >= 50
-        ? "50"
-        : `${sign}${Math.max(1, Math.min(49, numericValue || 25))}`;
-
+  function applySign(sign: "+" | "-", input: ActiveInput = activeInput): void {
+  // A sign tapped first keeps the entry fresh, so the next digits replace it.
+  if (input === "ballOn") {
+    const nextEntry = applyYardLineSide(ballOnEntry, sign);
     setBallOnEntry(nextEntry);
-    setForm((prev) => ({ ...prev, ballOn: parseBallOn(nextEntry) }));
-    setBallOnFreshEdit(false);
+    setBallOnSide(sign);
+    if (isYardLineComplete(nextEntry)) {
+      updateField("ballOn", parseBallOn(nextEntry));
+    }
     return;
   }
 
-  if (activeInput === "resultBallOn") {
-    const raw = resultBallOnEntry.trim();
-    const currentDigits = raw === "50" ? "50" : raw.replace(/^[+-]/, "") || "25";
-    const numericValue = Number(currentDigits || 25);
-    const nextEntry =
-      numericValue >= 50
-        ? "50"
-        : `${sign}${Math.max(1, Math.min(49, numericValue || 25))}`;
-
-    setResultBallOnEntry(nextEntry);
-    setResultBallOnFreshEdit(false);
+  if (input === "resultBallOn") {
+    setResultBallOnEntry(applyYardLineSide(resultBallOnEntry, sign));
+    setResultBallOnSide(sign);
     return;
   }
 
   setForm((prev) => {
-    const value = Math.abs(Number(prev[activeInput] || 0));
-    return { ...prev, [activeInput]: sign === "+" ? value : -value };
+    const value = Math.abs(Number(prev[input] || 0));
+    return { ...prev, [input]: sign === "+" ? value : -value };
   });
 }
 
-  function clearResultBallOn(): void {
-    const formatted = formatBallOn(form.ballOn);
-    setResultBallOnEntry(formatted);
-    setResultBallOnFreshEdit(true);
+  /** Shows a yard line that the next digit replaces. */
+  function restartBallOn(entry: string): void {
+    setBallOnEntry(entry);
+    setBallOnFreshEdit(true);
+    setBallOnSide("");
   }
 
-  function isTouchdownResult(result: string): boolean {
-    const normalized = String(result || "").trim().toLowerCase();
-    return (
-      normalized === "touchdown" ||
-      normalized === "rush td" ||
-      normalized === "complete td" ||
-      normalized === "complete, td"
-    );
+  function restartResultBallOn(entry: string): void {
+    setResultBallOnEntry(entry);
+    setResultBallOnFreshEdit(true);
+    setResultBallOnSide("");
+  }
+
+  function clearResultBallOn(): void {
+    restartResultBallOn(formatBallOn(form.ballOn));
   }
 
   function normalizePlay(data: PlayForm & { id: string }): Play {
@@ -2278,8 +2356,7 @@ setForm((prev) => {
 
     setBallOnEntry(formatBallOn(nextBallOn));
     setBallOnFreshEdit(false);
-    setResultBallOnEntry(formatBallOn(nextBallOn));
-    setResultBallOnFreshEdit(true);
+    restartResultBallOn(formatBallOn(nextBallOn));
     setActiveInput("resultBallOn");
     setEntryStep("call");
   }
@@ -2297,8 +2374,9 @@ setForm((prev) => {
     setForm(nextForm);
     setBallOnEntry(previousSnapshot.ballOnEntry);
     setBallOnFreshEdit(previousSnapshot.ballOnFreshEdit);
-    setResultBallOnEntry(previousSnapshot.resultBallOnEntry);
-    setResultBallOnFreshEdit(previousSnapshot.resultBallOnFreshEdit);
+    undoingRef.current = nextForm.ballOn !== form.ballOn;
+    restartResultBallOn(previousSnapshot.resultBallOnEntry);
+    setActiveInput("resultBallOn");
     setEntryStep("result");
 
     void persistGameStateNow(
@@ -2321,8 +2399,7 @@ setForm((prev) => {
     setBallOnEntry(formatBallOn(nextForm.ballOn));
     setBallOnFreshEdit(false);
     setEntryStep("call");
-    setResultBallOnEntry(formatBallOn(nextForm.ballOn));
-    setResultBallOnFreshEdit(true);
+    restartResultBallOn(formatBallOn(nextForm.ballOn));
     setActiveInput("resultBallOn");
 
     void persistGameStateNow(nextPlays, nextForm, nextUndoHistory, null);
@@ -2526,15 +2603,13 @@ setForm((prev) => {
                       className="row-span-2 h-full min-h-[115px] text-base xl:min-h-[147px] xl:text-lg"
                       onClick={() => {
                         if (activeInput === "ballOn") {
-                          setBallOnEntry("-25");
+                          restartBallOn("-25");
                           updateField("ballOn", 25);
-                          setBallOnFreshEdit(true);
                           return;
                         }
 
                         if (activeInput === "resultBallOn") {
-                          setResultBallOnEntry(formatBallOn(form.ballOn));
-                          setResultBallOnFreshEdit(true);
+                          clearResultBallOn();
                           return;
                         }
 
@@ -2570,15 +2645,13 @@ setForm((prev) => {
                       className="h-[56px] text-lg xl:h-[72px] xl:text-xl"
                       onClick={() => {
                         if (activeInput === "ballOn") {
-                          setBallOnEntry("-25");
+                          restartBallOn("-25");
                           updateField("ballOn", 25);
-                          setBallOnFreshEdit(true);
                           return;
                         }
 
                         if (activeInput === "resultBallOn") {
-                          setResultBallOnEntry("-25");
-                          setResultBallOnFreshEdit(true);
+                          restartResultBallOn("-25");
                         }
                       }}
                     >
@@ -2637,12 +2710,12 @@ setForm((prev) => {
                 <div
                   onClick={() => {
                     setActiveInput("ballOn");
-                    setBallOnFreshEdit(true);
+                    restartBallOn(formatBallOn(form.ballOn));
                   }}
                 >
                   <StatBox
                     label="BALL ON"
-                    value={formatBallOn(form.ballOn)}
+                    value={activeInput === "ballOn" ? ballOnEntry : formatBallOn(form.ballOn)}
                     blue
                     active={activeInput === "ballOn"}
                   />
@@ -2752,7 +2825,7 @@ setForm((prev) => {
                     className="h-[56px] text-xl xl:h-[72px] xl:text-2xl"
                     onClick={() => {
                       setActiveInput("resultBallOn");
-                      appendDigit(key);
+                      appendDigit(key, "resultBallOn");
                     }}
                   >
                     {key}
@@ -2760,10 +2833,12 @@ setForm((prev) => {
                 ))}
 
                 <KeyButton
-                  className="h-[56px] text-xl xl:h-[72px] xl:text-2xl"
+                  className={`h-[56px] text-xl xl:h-[72px] xl:text-2xl ${
+                    goStatus.missing === "side" ? "ring-4 ring-yellow-400" : ""
+                  }`}
                   onClick={() => {
                     setActiveInput("resultBallOn");
-                    applySign("-");
+                    applySign("-", "resultBallOn");
                   }}
                 >
                   -
@@ -2773,17 +2848,19 @@ setForm((prev) => {
                   className="h-[56px] text-xl xl:h-[72px] xl:text-2xl"
                   onClick={() => {
                     setActiveInput("resultBallOn");
-                    appendDigit("0");
+                    appendDigit("0", "resultBallOn");
                   }}
                 >
                   0
                 </KeyButton>
 
                 <KeyButton
-                  className="h-[56px] text-xl xl:h-[72px] xl:text-2xl"
+                  className={`h-[56px] text-xl xl:h-[72px] xl:text-2xl ${
+                    goStatus.missing === "side" ? "ring-4 ring-yellow-400" : ""
+                  }`}
                   onClick={() => {
                     setActiveInput("resultBallOn");
-                    applySign("+");
+                    applySign("+", "resultBallOn");
                   }}
                 >
                   +
@@ -2797,7 +2874,9 @@ setForm((prev) => {
   type="button"
   onClick={() => {
     setActiveInput("resultBallOn");
-    setResultBallOnFreshEdit(true);
+    // Don't let an unanswered + or - question slip through as this side.
+    if (goStatus.missing === "side") clearResultBallOn();
+    else restartResultBallOn(resultBallOnEntry);
   }}
   className={[
     "mt-1 flex h-10 w-full items-center justify-center rounded-xl border bg-white text-lg font-semibold text-zinc-700 xl:mt-2 xl:h-12 xl:text-xl",
@@ -2927,8 +3006,8 @@ setForm((prev) => {
                   label="Run / Pass Tag"
                   items={libraries.playTag}
                   selectedValue={form.playTag ?? ""}
-                  span={2}
-                  columns={2}
+                  span={libraries.playTag.length > 10 ? 2.7 : 2}
+                  columns={libraries.playTag.length > 10 ? 3 : 2}
                   onSelect={(value) => applyPlaylistSelection("playTag", value)}
                 />
                 <EntryButtonGroup
